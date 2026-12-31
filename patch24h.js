@@ -1,5 +1,32 @@
-/* PulseTime 24-Hour & Overnight Shift Support (patch24h.js) */
+/* PulseTime 24-Hour, Overnight, Custom OT Start & Night Meal Break (patch24h.js) */
 (function () {
+  function fmtHM(hrs) {
+    const mins = Math.round(hrs * 60);
+    return `${Math.floor(mins / 60)}:${String(mins % 60).padStart(2, '0')}`;
+  }
+
+  function ensureExtraShiftInputs() {
+    if (!document.getElementById('shPostOtFrom')) {
+      const postEl = document.getElementById('shPostOtAfter');
+      const postField = postEl && postEl.closest('.field');
+      if (postField) {
+        postField.insertAdjacentHTML('afterend', `
+          <div class="field"><label>⚡ OT ගණන් හදන්නේ සිට</label><input type="time" id="shPostOtFrom" value="17:00" oninput="renderShiftPreview()" /></div>
+        `);
+      }
+    }
+    if (!document.getElementById('shNightOtBreakAfter')) {
+      const refInput = document.getElementById('shOtBreakMins');
+      const fieldDiv = refInput && refInput.closest('.field');
+      if (fieldDiv) {
+        fieldDiv.insertAdjacentHTML('afterend', `
+          <div class="field"><label>🍽️ රෑ OT කෑම Cutoff (&gt;)</label><input type="time" id="shNightOtBreakAfter" value="21:00" oninput="renderShiftPreview()" /></div>
+          <div class="field"><label>රෑ අඩු කරන Mins</label><input type="number" id="shNightOtBreakMins" value="0" min="0" style="width:76px;" oninput="renderShiftPreview()" /></div>
+        `);
+      }
+    }
+  }
+
   function getShiftWin(empId, dateStr) {
     const emp = state.employees[empId] || { epf: empId, name: '', section: 'General', defaultShiftId: '' };
     const ov = state.overrides[`${empId}|${dateStr}`] || {};
@@ -164,6 +191,7 @@
     const slOutToMin = relRuleDepart(shift.slOutTo || '16:50', false);
     const preOtBeforeMin = relPreOt(shift.preOtBefore || shift.start);
     const postOtAfterMin = relRuleDepart(shift.postOtAfter || shift.end, true);
+    const postOtFromMin = relRuleDepart(shift.postOtFrom || shift.end, true);
     const otStep = Math.max(1, shift.otStep || 15);
 
     const dow = new Date(dayMs).getUTCDay();
@@ -252,7 +280,15 @@
         lateMins = 0;
       } else {
         if (shift.allowPreOT && effInMin <= preOtBeforeMin) preOTMins = Math.floor((startMin - effInMin) / otStep) * otStep;
-        if (effOutMin >= postOtAfterMin) postOTMins = Math.floor((effOutMin - endMinAbs) / otStep) * otStep;
+        if (effOutMin >= postOtAfterMin) {
+          let rawPostOt = Math.max(0, effOutMin - postOtFromMin);
+          const nBrkMins = shift.nightOtBreakMins ?? 0;
+          if (nBrkMins > 0) {
+            const nBrkCut = relRuleDepart(shift.nightOtBreakAfter || '21:00', false);
+            if (effOutMin > nBrkCut && postOtFromMin < nBrkCut) rawPostOt = Math.max(0, rawPostOt - nBrkMins);
+          }
+          postOTMins = Math.floor(rawPostOt / otStep) * otStep;
+        }
         normalMins = Math.max(0, Math.min(effOutMin, endMinAbs) - Math.max(effInMin, startMin) - (shift.breakMins || 0));
       }
     }
@@ -275,6 +311,16 @@
       postOT: round2(postOTMins / 60),
       otDayHrs: round2(otDayMins / 60)
     };
+  };
+
+  window.getHoursCellHtml = function (r) {
+    const normOT = round2(r.preOT + r.postOT);
+    let h = '';
+    if (r.normalHrs > 0) h += `<span style="font-weight:700;">${r.normalHrs.toFixed(1)}h</span> `;
+    if (r.lateMins > 0 && r.effectiveCode === 'PR') h += `<span class="late-pill">Late ${r.lateMins}m</span> `;
+    if (normOT > 0) h += `<span class="ot-pill">⚡ +${normOT.toFixed(2)}h (${fmtHM(normOT)})</span> `;
+    if (r.otDayHrs > 0) h += `<span class="ot-pill ot-wknd">★ ${r.otDayHrs.toFixed(2)}h (${fmtHM(r.otDayHrs)}) OT</span>`;
+    return h || `<span style="color:#cbd5e1;">—</span>`;
   };
 
   window.renderRowHtml = function (r, idx) {
@@ -362,5 +408,79 @@
     origResetManualTime(dateStr, field);
   };
 
+  const origOnShiftStartEndChange = window.onShiftStartEndChange;
+  window.onShiftStartEndChange = function () {
+    ensureExtraShiftInputs();
+    origOnShiftStartEndChange();
+    if (!document.getElementById('editShiftId').value) {
+      const fEl = document.getElementById('shPostOtFrom');
+      if (fEl) fEl.value = document.getElementById('shEnd').value || '17:00';
+      renderShiftPreview();
+    }
+  };
+
+  const origOpenShiftEditor = window.openShiftEditor;
+  window.openShiftEditor = function (shiftId) {
+    ensureExtraShiftInputs();
+    origOpenShiftEditor(shiftId);
+    const s = shiftId ? getShiftById(shiftId) : null;
+    document.getElementById('shPostOtFrom').value = (s && s.postOtFrom) || (s && s.end) || '17:00';
+    document.getElementById('shNightOtBreakAfter').value = (s && s.nightOtBreakAfter) || '21:00';
+    document.getElementById('shNightOtBreakMins').value = (s && s.nightOtBreakMins !== undefined) ? s.nightOtBreakMins : 0;
+    renderShiftPreview();
+  };
+
+  const origRenderShiftPreview = window.renderShiftPreview;
+  window.renderShiftPreview = function () {
+    origRenderShiftPreview();
+    const pfEl = document.getElementById('shPostOtFrom');
+    const nbEl = document.getElementById('shNightOtBreakMins');
+    const naEl = document.getElementById('shNightOtBreakAfter');
+    const prevEl = document.getElementById('shiftTimelinePreview');
+    if (pfEl && prevEl) {
+      prevEl.insertAdjacentHTML('beforeend', `<span class="rtag c-OT">⏱️ OT Count From ${pfEl.value}</span>`);
+    }
+    if (nbEl && naEl && prevEl && Number(nbEl.value) > 0) {
+      prevEl.insertAdjacentHTML('beforeend', `<span class="rtag c-HD">🍽️ Night &gt;${naEl.value} (-${nbEl.value}m)</span>`);
+    }
+  };
+
+  window.saveShift = function () {
+    const id = document.getElementById('editShiftId').value || ('SH_' + Date.now());
+    const name = document.getElementById('shName').value.trim();
+    const start = document.getElementById('shStart').value, end = document.getElementById('shEnd').value;
+    if (!name || !start || !end) { alert('Shift නම සහ Start/End වෙලාවන් දෙන්න!'); return; }
+    const pfEl = document.getElementById('shPostOtFrom');
+    const nbAfterEl = document.getElementById('shNightOtBreakAfter');
+    const nbMinsEl = document.getElementById('shNightOtBreakMins');
+    const obj = {
+      id, name, start, end,
+      color: document.getElementById('shColor').value || 'indigo',
+      breakMins: parseInt(document.getElementById('shBreak').value) || 0,
+      lateAfter: document.getElementById('shLateAfter').value || start,
+      hdInFrom: document.getElementById('shHdInFrom').value || '09:00',
+      hdInMax: document.getElementById('shHdInMax').value || '12:00',
+      hdOutMin: document.getElementById('shHdOutMin').value || '12:00',
+      slOutFrom: document.getElementById('shSlOutFrom').value || '15:00',
+      slOutTo: document.getElementById('shSlOutTo').value || end,
+      preOtBefore: document.getElementById('shPreOtBefore').value || start,
+      postOtAfter: document.getElementById('shPostOtAfter').value || end,
+      postOtFrom: (pfEl && pfEl.value) || end,
+      otStep: Math.max(1, parseInt(document.getElementById('shOtStep').value) || 15),
+      otBreakAfter: document.getElementById('shOtBreakAfter').value || '14:00',
+      otBreakMins: parseInt(document.getElementById('shOtBreakMins').value) || 0,
+      nightOtBreakAfter: (nbAfterEl && nbAfterEl.value) || '21:00',
+      nightOtBreakMins: (nbMinsEl && parseInt(nbMinsEl.value)) || 0,
+      satType: document.getElementById('shSatType').value,
+      sunType: document.getElementById('shSunType').value,
+      allowPreOT: document.getElementById('shAllowPreOT').checked,
+      autoDetect: document.getElementById('shAutoDetect').checked
+    };
+    const idx = state.shifts.findIndex(s => s.id === id);
+    if (idx >= 0) state.shifts[idx] = obj; else state.shifts.push(obj);
+    closeShiftEditor(); saveState(); cloudSyncShifts(); refreshAll(); showToast('✅ Shift Save විය!');
+  };
+
+  ensureExtraShiftInputs();
   refreshAll();
 })();
