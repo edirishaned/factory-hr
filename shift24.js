@@ -1,6 +1,6 @@
-/* PulseTime Isolated 24-Hour Shift Support (shift24.js)
-   Applies ONLY to the Shift named "Day+Night 24H".
-   All other shifts (including 24 Hrs OT Shift, General, Day 12H, Night 12H) stay 100% untouched! */
+/* PulseTime Isolated 24-Hour Shift Support + Data Safety Lock (shift24.js)
+   - 24H logic applies ONLY to the Shift named "Day+Night 24H".
+   - Protects live data from accidental "Demo" or "Clear All" clicks. */
 (function () {
   const origCompute = window.computeDayRecord;
 
@@ -244,6 +244,40 @@
       const nextD = msToDateStr(dateStrToMs(dateStr) + 86400000);
       if (currentDates.includes(nextD)) window.updateRowInPlace(nextD, true);
     }
+  };
+
+  // === DATA SAFETY LOCK (Protects live data from accidental Demo / Clear All clicks) ===
+  function updateDemoBtnVisibility() {
+    const demoBtn = document.querySelector('button[onclick="loadDemoData()"]');
+    if (demoBtn) demoBtn.style.display = Object.keys(state.employees || {}).length > 0 ? 'none' : '';
+  }
+
+  const origRefreshAll = window.refreshAll;
+  window.refreshAll = function () {
+    origRefreshAll();
+    updateDemoBtnVisibility();
+  };
+
+  const origLoadDemo = window.loadDemoData;
+  window.loadDemoData = function () {
+    if (Object.keys(state.employees || {}).length > 0) {
+      alert('⛔ දැනට සැබෑ සේවක දත්ත ඇති නිසා Demo Data දැමීම අවහිර කර ඇත!');
+      return;
+    }
+    if (!confirm('Demo Data Load කරන්නද?')) return;
+    origLoadDemo();
+  };
+
+  window.clearAllData = function () {
+    const ans = prompt('⚠️ අවවාදයයි! සියලුම සේවක දත්ත, Punches සහ Manual Edits මැකී යනු ඇත.\n\nඇත්තටම මකන්න අවශ්‍ය නම් DELETE ලෙස type කර OK ඔබන්න:');
+    if (!ans || ans.trim().toUpperCase() !== 'DELETE') {
+      showToast('🛡️ Clear All අවලංගු කළා — දත්ත ආරක්ෂිතයි.');
+      return;
+    }
+    exportBackup();
+    state.employees = {}; state.punches = {}; state.overrides = {}; selectedId = null;
+    saveState(); cloudSyncWhole(); refreshAll();
+    showToast('🗑 Backup Save වී දත්ත ඉවත් විය.');
   };
 
   refreshAll();
