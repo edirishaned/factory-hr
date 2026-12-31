@@ -1,6 +1,4 @@
-/* PulseTime Isolated 24-Hour Shift Support + Data Safety Lock (shift24.js)
-   - 24H logic applies ONLY to the Shift named "Day+Night 24H".
-   - Protects live data from accidental "Demo" or "Clear All" clicks. */
+/* PulseTime Isolated 24-Hour Shift + OT/Full Days Summary + Data Safety Lock (shift24.js) */
 (function () {
   const origCompute = window.computeDayRecord;
 
@@ -195,7 +193,7 @@
 
     if (!nonWork && hasBothValid) {
       const brkDed = shift.otBreakMins ?? 60;
-      const nightBrkCut = 22 * 60; // 10:00 PM
+      const nightBrkCut = 22 * 60;
       if (dayType === 'OT') {
         const otStart = Math.ceil(effInMin / otStep) * otStep;
         const otEnd = Math.floor(effOutMin / otStep) * otStep;
@@ -246,10 +244,149 @@
     }
   };
 
-  // === DATA SAFETY LOCK (Protects live data from accidental Demo / Clear All clicks) ===
+  // === OT DAYS & TOTAL FULL DAYS (WORK + OT) IN SUMMARY, UI & EXCEL ===
+  const origSummary = window.computeEmployeeSummary;
+  window.computeEmployeeSummary = function (empId, dates) {
+    const s = origSummary(empId, dates);
+    let otDays = 0;
+    for (const d of dates) {
+      const r = computeDayRecord(empId, d);
+      if (r.dayType === 'OT' && ['PR', 'SL', 'HD'].includes(r.effectiveCode)) {
+        otDays += (r.effectiveCode === 'HD' ? 0.5 : 1);
+      }
+    }
+    s.otDays = round2(otDays);
+    s.totalFullDays = round2(s.workDays + s.otDays);
+    return s;
+  };
+
+  const origRenderProfileInsights = window.renderProfileInsights;
+  window.renderProfileInsights = function (records) {
+    origRenderProfileInsights(records);
+    const topEl = document.getElementById('tsTotalsTop');
+    if (!topEl || !selectedId || !records || !records.length) return;
+    const s = computeEmployeeSummary(selectedId, records.map(r => r.dateStr));
+    const firstBox = topEl.querySelector('.top-metric');
+    if (firstBox) {
+      firstBox.insertAdjacentHTML('afterend', `
+        <div class="top-metric"><span>OT Days</span><strong style="color:#7c3aed">${s.otDays}</strong></div>
+        <div class="top-metric"><span>Full Days (W+OT)</span><strong style="color:#0f766e">${s.totalFullDays}</strong></div>
+      `);
+    }
+    const legEl = document.getElementById('donutLegend');
+    if (legEl) {
+      legEl.insertAdjacentHTML('beforeend', `
+        <div class="leg-item" style="background:#e9d5ff; color:#581c87;">
+          <span class="leg-dot" style="background:#9333ea;"></span><span>OT Days: ${s.otDays}</span>
+        </div>
+        <div class="leg-item" style="background:#ccfbf1; color:#115e59;">
+          <span class="leg-dot" style="background:#0d9488;"></span><span>Full Days: ${s.totalFullDays}</span>
+        </div>
+      `);
+    }
+  };
+
+  function ensureSummaryHeaders() {
+    const tr = document.querySelector('#tab-summary thead tr');
+    if (!tr || tr.dataset.otColsAdded === '1') return;
+    const ths = tr.querySelectorAll('th');
+    if (ths.length >= 4) {
+      ths[3].insertAdjacentHTML('afterend', '<th class="num c-text-purple">OT Days</th><th class="num" style="color:#0f766e;">Full Days</th>');
+      tr.dataset.otColsAdded = '1';
+    }
+  }
+
+  const origRenderSummary = window.renderSummary;
+  window.renderSummary = function () {
+    ensureSummaryHeaders();
+    origRenderSummary();
+    const tb = document.getElementById('summaryBody');
+    if (!tb) return;
+    const q = (document.getElementById('sumSearch').value || '').trim().toLowerCase();
+    const sec = document.getElementById('sumSecFilter').value;
+    const dates = getDateRange(state.config.startDate, state.config.endDate);
+    const rows = getSortedIds().filter(id => {
+      const e = state.employees[id];
+      if (sec && e.section !== sec) return false;
+      if (q && !id.toLowerCase().includes(q) && !(e.name || '').toLowerCase().includes(q)) return false;
+      return true;
+    });
+    const trs = tb.querySelectorAll('tr');
+    if (!rows.length && trs[0] && trs[0].firstElementChild) {
+      trs[0].firstElementChild.setAttribute('colspan', '19');
+      return;
+    }
+    trs.forEach((tr, i) => {
+      const id = rows[i];
+      if (!id) return;
+      const s = computeEmployeeSummary(id, dates);
+      const tds = tr.querySelectorAll('td');
+      if (tds.length >= 4) {
+        tds[3].insertAdjacentHTML('afterend', `<td class="num c-text-purple"><b>${s.otDays}</b></td><td class="num" style="color:#0f766e;"><b>${s.totalFullDays}</b></td>`);
+      }
+    });
+  };
+
+  window.buildSummarySheetRows = function (ids, dates) {
+    const rows = [['No.', 'Name', 'Section', 'Default Shift', 'Work Days', 'OT Days', 'Full Days', 'Covering', 'Cov Off', 'AL', 'CL', 'ML', 'Short Leave', 'Half Day', 'Absent/NP', 'Late Count', 'Late Mins', 'Normal Hrs', 'Pre-OT', 'Post-OT', 'Norm OT', 'OT Day Hrs', 'TOTAL OT']];
+    for (const id of ids) {
+      const emp = state.employees[id], s = computeEmployeeSummary(id, dates);
+      const shObj = getExistingShift(emp.defaultShiftId);
+      const shName = shObj ? shObj.name : 'Unassigned';
+      rows.push([id, emp.name || '', emp.section, shName, s.workDays, s.otDays, s.totalFullDays, s.covering, s.covOff, s.al, s.cl, s.ml, s.sl, s.hd, s.absent, s.lateCount, s.lateMinsTotal, s.normalHrs, s.preOT, s.postOT, s.totalNormOT, s.otDayHrs, s.grandTotalOT]);
+    }
+    return rows;
+  };
+
+  window.exportPerProfileWorkbook = function () {
+    const ids = getSortedIds(), dates = getDateRange(state.config.startDate, state.config.endDate);
+    if (!ids.length) { alert('Export කිරීමට දත්ත නොමැත!'); return; }
+    const sheets = [{ name: 'Summary', rows: buildSummarySheetRows(ids, dates) }];
+    for (const id of ids) {
+      const emp = state.employees[id], s = computeEmployeeSummary(id, dates);
+      const shObj = getExistingShift(emp.defaultShiftId);
+      const shName = shObj ? shObj.name : 'Unassigned';
+      const rows = [
+        ['Employee No.', id, 'Name', emp.name || '-', 'Section', emp.section, 'Default Shift', shName],
+        ['Period', `${state.config.startDate} to ${state.config.endDate}`, 'Work Days', s.workDays, 'OT Days', s.otDays, 'Full Days', s.totalFullDays, 'Covering / Off', `${s.covering} / ${s.covOff}`, 'TOTAL OT', s.grandTotalOT],
+        ['AL / CL / ML', `${s.al} / ${s.cl} / ${s.ml}`, 'SL / HD', `${s.sl} / ${s.hd}`, 'Late', `${s.lateCount}d (${s.lateMinsTotal}m)`, 'Norm OT / OT Day', `${s.totalNormOT} / ${s.otDayHrs}`],
+        [],
+        ['Date', 'Day', 'Day Type', 'Shift', 'FP In', 'FP Out', 'Manual In', 'Manual Out', 'Final In', 'Final Out', 'Status', 'Late Mins', 'Normal Hrs', 'Pre-OT', 'Post-OT', 'OT Day Hrs', 'Total OT', 'Alert', 'Note']
+      ];
+      for (const d of dates) {
+        const r = computeDayRecord(id, d);
+        rows.push([r.dateStr, r.dayName, r.dayType, r.shift.name, r.rawInStr, r.rawOutStr, r.ov.manualIn || '', r.ov.manualOut || '', r.effInStr, r.effOutStr, r.effectiveCode, r.lateMins, r.normalHrs, r.preOT, r.postOT, r.otDayHrs, round2(r.preOT + r.postOT + r.otDayHrs), r.issueMsg || '', r.ov.note || '']);
+      }
+      rows.push(['TOTAL', '', '', '', '', '', '', '', '', '', '', s.lateMinsTotal, s.normalHrs, s.preOT, s.postOT, s.otDayHrs, s.grandTotalOT, '', '']);
+      sheets.push({ name: `ID_${id}`, rows });
+    }
+    writeMultiSheetExcel(sheets, `All_Profiles_${state.config.startDate}_to_${state.config.endDate}`);
+  };
+
+  window.exportSingleProfile = function () {
+    if (!selectedId) return;
+    const emp = state.employees[selectedId], dates = getDateRange(state.config.startDate, state.config.endDate);
+    const s = computeEmployeeSummary(selectedId, dates);
+    const rows = [
+      ['Employee No.', selectedId, 'Name', emp.name || '-', 'Section', emp.section],
+      ['Work Days', s.workDays, 'OT Days', s.otDays, 'Full Days', s.totalFullDays, 'Covering', s.covering, 'Norm OT', s.totalNormOT, 'OT Day', s.otDayHrs, 'TOTAL OT', s.grandTotalOT],
+      [],
+      ['Date', 'Day', 'Day Type', 'Shift', 'FP In', 'FP Out', 'Manual In', 'Manual Out', 'Final In', 'Final Out', 'Status', 'Late Mins', 'Normal', 'Pre-OT', 'Post-OT', 'OT Day Hrs', 'Total OT', 'Note']
+    ];
+    for (const d of dates) {
+      const r = computeDayRecord(selectedId, d);
+      rows.push([r.dateStr, r.dayName, r.dayType, r.shift.name, r.rawInStr, r.rawOutStr, r.ov.manualIn || '', r.ov.manualOut || '', r.effInStr, r.effOutStr, r.effectiveCode, r.lateMins, r.normalHrs, r.preOT, r.postOT, r.otDayHrs, round2(r.preOT + r.postOT + r.otDayHrs), r.ov.note || '']);
+    }
+    writeMultiSheetExcel([{ name: `ID_${selectedId}`, rows }], `Profile_${selectedId}_${state.config.startDate}`);
+  };
+
+  // === DATA SAFETY LOCK ===
   function updateDemoBtnVisibility() {
+    const hasData = Object.keys(state.employees || {}).length > 0;
     const demoBtn = document.querySelector('button[onclick="loadDemoData()"]');
-    if (demoBtn) demoBtn.style.display = Object.keys(state.employees || {}).length > 0 ? 'none' : '';
+    const clearBtn = document.querySelector('button[onclick="clearAllData()"]');
+    if (demoBtn) demoBtn.style.display = hasData ? 'none' : '';
+    if (clearBtn) clearBtn.style.display = hasData ? 'none' : '';
   }
 
   const origRefreshAll = window.refreshAll;
