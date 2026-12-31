@@ -1,6 +1,7 @@
-/* PulseTime Isolated 24-Hour Shift + OT/Full Days Summary + Data Safety Lock (shift24.js) */
+/* PulseTime Isolated 24-Hour Shift + OT/Full Days + Check Tracker + Safety Lock (shift24.js) */
 (function () {
   const origCompute = window.computeDayRecord;
+  let checkTrackerMode = 'pending';
 
   function is24Shift(sh) {
     const nm = String((sh && sh.name) || '').replace(/\s+/g, '').toLowerCase();
@@ -380,6 +381,270 @@
     writeMultiSheetExcel([{ name: `ID_${selectedId}`, rows }], `Profile_${selectedId}_${state.config.startDate}`);
   };
 
+  // === CHECK TRACKER (Settings Tab + Profile Checked Button + Excel Export) ===
+  function ensureExtraUI() {
+    const profBar = document.querySelector('#tab-timesheet .profile-top .no-print');
+    if (profBar && !document.getElementById('tsCheckedToggleBtn')) {
+      profBar.insertAdjacentHTML('beforeend',
+        '<button type="button" id="tsCheckedToggleBtn" class="btn btn-sm" onclick="toggleProfileChecked()">⬜ Checked නැත</button>'
+      );
+    }
+
+    const subTabs = document.querySelector('#tab-settings .subtabs');
+    if (subTabs && !document.getElementById('subtabBtnCheckTracker')) {
+      subTabs.insertAdjacentHTML('beforeend',
+        '<button type="button" id="subtabBtnCheckTracker" class="subtab" onclick="switchSubTab(\'checktracker\', this)">✅ Check Tracker (බලපු / නොබලපු)</button>'
+      );
+    }
+
+    const settingsCard = document.querySelector('#tab-settings .card');
+    if (settingsCard && !document.getElementById('sub-checktracker')) {
+      settingsCard.insertAdjacentHTML('beforeend', `
+        <div id="sub-checktracker" class="subpanel">
+          <div class="flex-between" style="margin-bottom:12px;">
+            <div style="display:flex; gap:6px; flex-wrap:wrap;">
+              <button type="button" class="subtab active" id="ctMode-pending" onclick="setCheckTrackerMode('pending')">⏳ බලන්න තියෙන අය (<span id="ctPendingCnt">0</span>)</button>
+              <button type="button" class="subtab" id="ctMode-checked" onclick="setCheckTrackerMode('checked')">✅ බලපු අය (<span id="ctCheckedCnt">0</span>)</button>
+              <button type="button" class="subtab" id="ctMode-all" onclick="setCheckTrackerMode('all')">📋 සියලුම අය (<span id="ctAllCnt">0</span>)</button>
+            </div>
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+              <button type="button" class="btn btn-emerald btn-sm" onclick="exportCheckTrackerExcel()">📥 Excel Download</button>
+              <button type="button" class="btn btn-ghost-danger btn-sm" onclick="resetAllChecked()">↺ Reset All Checks</button>
+            </div>
+          </div>
+
+          <div class="form-row" style="margin-bottom:12px;">
+            <input type="text" id="ctSearch" placeholder="🔍 No. / Name..." oninput="renderCheckTracker()" />
+            <select id="ctSecFilter" onchange="renderCheckTracker()"><option value="">All Sections</option></select>
+            <select id="ctShiftFilter" onchange="renderCheckTracker()"><option value="">All Shifts</option></select>
+          </div>
+
+          <div class="scroll-y-box" style="max-height:480px; overflow-x:auto;">
+            <table class="std-table">
+              <thead>
+                <tr>
+                  <th style="width:34px; text-align:center;">✓</th>
+                  <th>No.</th>
+                  <th>Name</th>
+                  <th>Shift</th>
+                  <th class="num">Work</th>
+                  <th class="num c-text-purple">OT Days</th>
+                  <th class="num" style="color:#0f766e;">Full Days</th>
+                  <th class="num">Absent</th>
+                  <th class="num">SL / HD</th>
+                  <th class="num">Norm Hrs</th>
+                  <th class="num c-text-indigo">Norm OT</th>
+                  <th class="num c-text-purple">OT Day</th>
+                  <th class="num sum-tot-head">TOTAL OT</th>
+                </tr>
+              </thead>
+              <tbody id="ctTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+      `);
+    }
+  }
+
+  window.updateProfileCheckedBtn = function () {
+    const btn = document.getElementById('tsCheckedToggleBtn');
+    if (!btn) return;
+    if (!selectedId || !state.employees[selectedId]) {
+      btn.style.display = 'none';
+      return;
+    }
+    btn.style.display = 'inline-flex';
+    const isChk = !!state.employees[selectedId].checked;
+    if (isChk) {
+      btn.textContent = '✅ Checked (බලා අවසන්)';
+      btn.setAttribute('style', 'background:#059669; color:#fff; border-color:#059669; font-weight:700;');
+    } else {
+      btn.textContent = '⬜ Check කරන්න';
+      btn.setAttribute('style', 'background:#f8fafc; color:#334155; border-color:#cbd5e1;');
+    }
+  };
+
+  window.toggleProfileChecked = function () {
+    if (!selectedId || !state.employees[selectedId]) return;
+    const next = !state.employees[selectedId].checked;
+    if (next) state.employees[selectedId].checked = true;
+    else delete state.employees[selectedId].checked;
+    saveState();
+    cloudSyncEmployee(selectedId);
+    updateProfileCheckedBtn();
+    renderEmpSidebar();
+    renderCheckTracker();
+    showToast(next ? `✅ #${selectedId} Checked ලෙස සටහන් විය!` : `⏳ #${selectedId} Check ඉවත් කරන ලදී.`);
+  };
+
+  window.setCheckTrackerMode = function (mode) {
+    checkTrackerMode = mode;
+    ['pending', 'checked', 'all'].forEach(m => {
+      const b = document.getElementById('ctMode-' + m);
+      if (b) b.classList.toggle('active', m === mode);
+    });
+    renderCheckTracker();
+  };
+
+  function getCheckTrackerIds() {
+    const q = ((document.getElementById('ctSearch') && document.getElementById('ctSearch').value) || '').trim().toLowerCase();
+    const sec = (document.getElementById('ctSecFilter') && document.getElementById('ctSecFilter').value) || '';
+    const sh = (document.getElementById('ctShiftFilter') && document.getElementById('ctShiftFilter').value) || '';
+    return getSortedIds().filter(id => {
+      const e = state.employees[id];
+      const isChk = !!e.checked;
+      if (checkTrackerMode === 'pending' && isChk) return false;
+      if (checkTrackerMode === 'checked' && !isChk) return false;
+      if (sec && e.section !== sec) return false;
+      if (sh === '__none__' && getExistingShift(e.defaultShiftId)) return false;
+      if (sh && sh !== '__none__' && e.defaultShiftId !== sh) return false;
+      if (q && !id.toLowerCase().includes(q) && !(e.name || '').toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }
+
+  window.renderCheckTracker = function () {
+    ensureExtraUI();
+    const allIds = getSortedIds();
+    let chkCnt = 0;
+    for (const id of allIds) if (state.employees[id].checked) chkCnt++;
+    const pendCnt = allIds.length - chkCnt;
+
+    const pEl = document.getElementById('ctPendingCnt');
+    const cEl = document.getElementById('ctCheckedCnt');
+    const aEl = document.getElementById('ctAllCnt');
+    if (pEl) pEl.textContent = pendCnt;
+    if (cEl) cEl.textContent = chkCnt;
+    if (aEl) aEl.textContent = allIds.length;
+
+    const sub = document.getElementById('sub-checktracker');
+    if (!sub || !sub.classList.contains('active')) return;
+
+    const secSel = document.getElementById('ctSecFilter');
+    if (secSel) {
+      const curSec = secSel.value, secs = getSections();
+      secSel.innerHTML = '<option value="">All Sections</option>' + secs.map(s => `<option value="${esc(s)}">${esc(s)}</option>`).join('');
+      if (secs.includes(curSec)) secSel.value = curSec;
+    }
+
+    const shSel = document.getElementById('ctShiftFilter');
+    if (shSel) {
+      const curSh = shSel.value;
+      shSel.innerHTML = '<option value="">All Shifts</option><option value="__none__">Unassigned</option>' +
+        state.shifts.map(s => `<option value="${esc(s.id)}">${esc(s.name)}</option>`).join('');
+      if (curSh) shSel.value = curSh;
+    }
+
+    const list = getCheckTrackerIds();
+    const tb = document.getElementById('ctTableBody');
+    if (!tb) return;
+    if (!list.length) {
+      const msg = checkTrackerMode === 'pending'
+        ? '🎉 සියලුම සේවකයින් Check කර අවසන්!'
+        : (checkTrackerMode === 'checked' ? 'තවම කිසිවෙකු Check කර නැත.' : 'සේවකයින් නොමැත.');
+      tb.innerHTML = `<tr><td colspan="13" class="hint" style="text-align:center; padding:24px;">${msg}</td></tr>`;
+      return;
+    }
+
+    const dates = getDateRange(state.config.startDate, state.config.endDate);
+    tb.innerHTML = list.map(id => {
+      const e = state.employees[id];
+      const s = computeEmployeeSummary(id, dates);
+      const shObj = getExistingShift(e.defaultShiftId);
+      const shBadge = shObj
+        ? `<span class="pill-btn" style="background:${SHIFT_COLOR_BADGE[shObj.color || 'indigo'] || SHIFT_COLOR_BADGE.indigo};">${esc(shObj.name)}</span>`
+        : '<span class="pill-btn c-OFF">Unassigned</span>';
+      return `<tr>
+        <td style="text-align:center;"><input type="checkbox" ${e.checked ? 'checked' : ''} style="width:17px; height:17px; cursor:pointer;" onchange="toggleCheckTrackerEmp('${escAttr(id)}', this.checked)" /></td>
+        <td><a href="#" onclick="openProfileAtDate('${escAttr(id)}',''); return false;" style="font-weight:800; color:var(--primary); text-decoration:none;">#${esc(id)}</a></td>
+        <td>${esc(e.name || '-')} <span class="hint" style="display:inline;">(${esc(e.section)})</span></td>
+        <td>${shBadge}</td>
+        <td class="num">${s.workDays}</td>
+        <td class="num c-text-purple"><b>${s.otDays}</b></td>
+        <td class="num" style="color:#0f766e;"><b>${s.totalFullDays}</b></td>
+        <td class="num" style="color:${s.absent ? '#dc2626;font-weight:700;' : 'inherit'}">${s.absent}</td>
+        <td class="num">${s.sl} / ${s.hd}</td>
+        <td class="num">${s.normalHrs.toFixed(1)}</td>
+        <td class="num c-text-indigo">${s.totalNormOT.toFixed(2)}</td>
+        <td class="num c-text-purple">${s.otDayHrs.toFixed(2)}</td>
+        <td class="num sum-tot-cell">${s.grandTotalOT.toFixed(2)}</td>
+      </tr>`;
+    }).join('');
+  };
+
+  window.toggleCheckTrackerEmp = function (id, isChecked) {
+    if (!state.employees[id]) return;
+    if (isChecked) state.employees[id].checked = true;
+    else delete state.employees[id].checked;
+    saveState();
+    cloudSyncEmployee(id);
+    updateProfileCheckedBtn();
+    renderEmpSidebar();
+    renderCheckTracker();
+    showToast(isChecked ? `✅ #${id} බලපු අය ගොඩට දැමුවා!` : `⏳ #${id} බලන්න තියෙන අය ගොඩට දැමුවා.`);
+  };
+
+  window.exportCheckTrackerExcel = function () {
+    const list = getCheckTrackerIds();
+    if (!list.length) { alert('Export කිරීමට දත්ත නොමැත!'); return; }
+    const dates = getDateRange(state.config.startDate, state.config.endDate);
+    const rows = [['Status', 'No.', 'Name', 'Section', 'Shift', 'Work Days', 'OT Days', 'Full Days', 'Absent/NP', 'Short Leave', 'Half Day', 'Late Count', 'Normal Hrs', 'Norm OT', 'OT Day Hrs', 'TOTAL OT']];
+    for (const id of list) {
+      const e = state.employees[id], s = computeEmployeeSummary(id, dates);
+      const shObj = getExistingShift(e.defaultShiftId);
+      rows.push([
+        e.checked ? 'Checked' : 'Pending',
+        id, e.name || '', e.section || 'General', shObj ? shObj.name : 'Unassigned',
+        s.workDays, s.otDays, s.totalFullDays, s.absent, s.sl, s.hd, s.lateCount,
+        s.normalHrs, s.totalNormOT, s.otDayHrs, s.grandTotalOT
+      ]);
+    }
+    const modeLabel = checkTrackerMode === 'checked' ? 'Checked' : (checkTrackerMode === 'pending' ? 'Pending' : 'All');
+    writeMultiSheetExcel([{ name: modeLabel, rows }], `Check_List_${modeLabel}_${state.config.startDate}_to_${state.config.endDate}`);
+  };
+
+  window.resetAllChecked = function () {
+    if (!confirm('සියලුම සේවකයින්ගේ Checked (✅) ලකුණු ඉවත් කර නව මාසයක් ලෙස ආරම්භ කරන්නද?')) return;
+    for (const e of Object.values(state.employees)) delete e.checked;
+    saveState();
+    cloudSyncWhole();
+    refreshAll();
+    showToast('↺ සියලුම Checked ලකුණු ඉවත් කරන ලදී.');
+  };
+
+  const origRenderEmpSidebar = window.renderEmpSidebar;
+  window.renderEmpSidebar = function () {
+    origRenderEmpSidebar();
+    document.querySelectorAll('#empSidebarList .rail-item').forEach(btn => {
+      const numEl = btn.querySelector('.rail-num');
+      if (!numEl) return;
+      const id = numEl.textContent.replace(/^#/, '').trim();
+      if (state.employees[id] && state.employees[id].checked) {
+        numEl.insertAdjacentHTML('beforeend', ' <span title="Checked" style="font-size:11px;">✅</span>');
+      }
+    });
+  };
+
+  const origRenderTimesheet = window.renderTimesheet;
+  window.renderTimesheet = function () {
+    origRenderTimesheet();
+    updateProfileCheckedBtn();
+  };
+
+  const origSwitchTab = window.switchTab;
+  window.switchTab = function (name, btn) {
+    origSwitchTab(name, btn);
+    if (name === 'settings') renderCheckTracker();
+    if (name === 'timesheet') updateProfileCheckedBtn();
+  };
+
+  const origSwitchSubTab = window.switchSubTab;
+  window.switchSubTab = function (name, btn) {
+    ensureExtraUI();
+    origSwitchSubTab(name, btn);
+    if (name === 'checktracker') renderCheckTracker();
+  };
+
   // === DATA SAFETY LOCK ===
   function updateDemoBtnVisibility() {
     const hasData = Object.keys(state.employees || {}).length > 0;
@@ -391,8 +656,11 @@
 
   const origRefreshAll = window.refreshAll;
   window.refreshAll = function () {
+    ensureExtraUI();
     origRefreshAll();
     updateDemoBtnVisibility();
+    updateProfileCheckedBtn();
+    renderCheckTracker();
   };
 
   const origLoadDemo = window.loadDemoData;
