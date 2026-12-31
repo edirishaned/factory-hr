@@ -5,7 +5,15 @@ const LEGACY_KEYS = ['factory_att_sys_v4', 'factory_att_sys_v3', 'factory_att_sy
 const CLOUD_CFG_KEY = 'pulsetime_firebase_cfg_v1';
 
 // ලැප්ටොප් 4-5 කටම GitHub එකෙන් කෙලින්ම connect වීමට, firebaseConfig එක මෙතන null වෙනුවට දැමිය හැක:
-const BAKED_FIREBASE_CONFIG = null;
+const BAKED_FIREBASE_CONFIG = {
+  apiKey: "AIzaSyASxRiguVfOW5UC_oEo6I1ocfh18qO26_E",
+  authDomain: "factory-hr-1b7aa.firebaseapp.com",
+  databaseURL: "https://factory-hr-1b7aa-default-rtdb.asia-southeast1.firebasedatabase.app",
+  projectId: "factory-hr-1b7aa",
+  storageBucket: "factory-hr-1b7aa.firebasestorage.app",
+  messagingSenderId: "1047547785261",
+  appId: "1:1047547785261:web:4b8cb6d54e7da7698148a4"
+};
 
 const DAY_TYPES = {
   WORK: { label: 'Work Day', cls: 'c-WORK', ico: '💼' },
